@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My SeaRoute Map</title>
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+  <link href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <style>
+    body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    #map { position: absolute; top: 0; bottom: 0; width: 100%; }
+
+    /* 左上のコントロールパネル */
+    .panel {
+      position: absolute; top: 12px; left: 12px; z-index: 10;
+      background: rgba(255, 255, 255, 0.94); padding: 12px 14px;
+      border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.15);
+      width: 250px; font-size: 13px;
+    }
+    .panel h1 { margin: 0 0 8px; font-size: 15px; color: #1e293b; }
+    .panel input {
+      width: 100%; box-sizing: border-box; padding: 6px 8px;
+      border: 1px solid #cbd5e1; border-radius: 4px; margin-bottom: 8px;
+    }
+    .filters { display: flex; gap: 4px; flex-wrap: wrap; }
+    .filters button {
+      flex: 1; padding: 5px 6px; border: 1px solid #cbd5e1; background: #fff;
+      border-radius: 4px; cursor: pointer; font-size: 12px;
+    }
+    .filters button.active { background: #0284c7; color: #fff; border-color: #0284c7; }
+    #status-bar {
+      margin-top: 8px; font-size: 11px; color: #475569;
+    }
+
+    /* ポップアップ装飾 */
+    .popup-title { font-weight: bold; font-size: 14px; margin-bottom: 4px; color: #0f172a; }
+    .popup-row { font-size: 12px; color: #334155; margin: 2px 0; }
+    .badge {
+      display: inline-block; padding: 2px 6px; border-radius: 4px;
+      font-size: 11px; color: #fff; margin-bottom: 6px;
+    }
+    .badge-ridden { background: #0284c7; }
+    .badge-planned { background: #e11d48; }
+    .badge-none { background: #64748b; }
+  </style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div class="panel">
+  <h1>個人用 航路マップ</h1>
+  <input id="search" type="text" placeholder="航路名・事業者・船名で検索..." />
+  <div class="filters">
+    <button data-status="all" class="active">すべて</button>
+    <button data-status="ridden">乗船済</button>
+    <button data-status="planned">予定</button>
+  </div>
+  <div id="status-bar">航路データを読み込み中...</div>
+</div>
+
+<script>
+  // 読み込むGeoJSONファイル一覧
+  const DATA_FILES = [
+    './data/Africa.geojson',
+    './data/Arab.geojson',
+    './data/Atlantic.geojson',
+    './data/Australia.geojson',
+    './data/europe_north.geojson',
+    './data/India.geojson',
+    './data/japan.geojson',
+    './data/mediterranean.geojson',
+    './data/New Zealand.geojson',
+    './data/North America.geojson',
+    './data/North Atlantic.geojson',
+    './data/Polynesia.geojson',
+    './data/sea_west.geojson',
+    './data/South America.geojson'
+  ];
+
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/positron',
+    center: [135.0, 35.0],
+    zoom: 4
+  });
+
+  map.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+  let allFeatures = [];
+  let currentStatus = 'all';
+  let currentKeyword = '';
+  const statusBar = document.getElementById('status-bar');
+
+  map.on('load', async () => {
+    let loadedCount = 0;
+    const seenIds = new Set();
+
+    // 14ファイルを並列で読み込み
+    const results = await Promise.all(
+      DATA_FILES.map(async (url) => {
+        try {
+          const res = await fetch(encodeURI(url));
+          if (!res.ok) return [];
+          const json = await res.json();
+          loadedCount++;
+          statusBar.textContent = `読み込み中... (${loadedCount} / ${DATA_FILES.length})`;
+
+          return (json.features || []).filter(f =>
+            f.geometry && (f.geometry.type === 'LineString' || f.geometry.type === 'MultiLineString')
+          );
+        } catch (e) {
+          console.warn('読み込みスキップ:', url, e);
+          return [];
+        }
+      })
+    );
+
+    // エリア境界で重複した同一航路を除外しながら統合
+    for (const features of results) {
+      for (const f of features) {
+        const osmId = f.id || (f.properties && f.properties['@id']);
+        if (osmId) {
+          if (seenIds.has(osmId)) continue;
+          seenIds.add(osmId);
+        }
+        allFeatures.push(f);
+      }
+    }
+
+    statusBar.textContent = `表示中: ${allFeatures.length.toLocaleString()} 航路`;
+
+    map.addSource('ferry-routes', {
+      type: 'geojson',
+      data: { type: 'FeatureCollection', features: allFeatures }
+    });
+
+    // 1. クリック当たり判定用の透明な太線
+    map.addLayer({
+      id: 'ferry-hitbox',
+      type: 'line',
+      source: 'ferry-routes',
+      paint: { 'line-color': 'transparent', 'line-width': 14 }
+    });
+
+    // 2. 実際に表示される航路ライン
+    map.addLayer({
+      id: 'ferry-lines',
+      type: 'line',
+      source: 'ferry-routes',
+      layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: {
+        'line-color': [
+          'match', ['get', 'my_status'],
+          'ridden', '#0284c7',
+          'planned', '#e11d48',
+          '#64748b'
+        ],
+        'line-width': [
+          'match', ['get', 'my_status'],
+          'ridden', 3.5,
+          'planned', 3.5,
+          2
+        ],
+        'line-dasharray': [2, 1.5]
+      }
+    });
+
+    map.on('mouseenter', 'ferry-hitbox', () => map.getCanvas().style.cursor = 'pointer');
+    map.on('mouseleave', 'ferry-hitbox', () => map.getCanvas().style.cursor = '');
+
+    map.on('click', 'ferry-hitbox', (e) => {
+      const p = e.features[0].properties;
+      const name = p['name:ja'] || p.name || p['name:en'] || '名称未設定の航路';
+      const operator = p.operator || '不明';
+      const duration = p.duration || '-';
+      const ship = p.my_ship || '';
+      const note = p.my_note || '';
+      const website = p.website || p.url || '';
+      const status = p.my_status || 'none';
+
+      const statusLabel = status === 'ridden' ? '乗船済' : status === 'planned' ? '乗船予定' : '未乗船';
+
+      let html = `
+        <span class="badge badge-${status}">${statusLabel}</span>
+        <div class="popup-title">${name}</div>
+        <div class="popup-row"><b>事業者:</b> ${operator}</div>
+        <div class="popup-row"><b>所要時間:</b> ${duration}</div>
+      `;
+      if (ship) html += `<div class="popup-row"><b>就航船:</b> ${ship}</div>`;
+      if (note) html += `<div class="popup-row"><b>メモ:</b> ${note}</div>`;
+      if (website) html += `<div class="popup-row"><a href="${website}" target="_blank" rel="noopener">公式サイトを開く</a></div>`;
+
+      new maplibregl.Popup().setLngLat(e.lngLat).setHTML(html).addTo(map);
+    });
+  });
+
+  function applyFilter() {
+    if (!map.getSource('ferry-routes')) return;
+    const filtered = allFeatures.filter(f => {
+      const p = f.properties || {};
+      const status = p.my_status || 'none';
+      const matchStatus = currentStatus === 'all' || status === currentStatus;
+      const text = `${p.name || ''} ${p['name:ja'] || ''} ${p['name:en'] || ''} ${p.operator || ''} ${p.my_ship || ''}`.toLowerCase();
+      const matchKeyword = !currentKeyword || text.includes(currentKeyword);
+      return matchStatus && matchKeyword;
+    });
+    map.getSource('ferry-routes').setData({ type: 'FeatureCollection', features: filtered });
+    statusBar.textContent = `表示中: ${filtered.length.toLocaleString()} / ${allFeatures.length.toLocaleString()} 航路`;
+  }
+
+  document.querySelectorAll('.filters button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.filters button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentStatus = btn.dataset.status;
+      applyFilter();
+    });
+  });
+
+  document.getElementById('search').addEventListener('input', (e) => {
+    currentKeyword = e.target.value.trim().toLowerCase();
+    applyFilter();
+  });
+</script>
+</body>
+</html>
